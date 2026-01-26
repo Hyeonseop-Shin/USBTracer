@@ -1,4 +1,5 @@
 # USBTracer
+![USBTracer_demo](https://github.com/user-attachments/assets/b906c4a7-0ac2-404c-912c-1c72195f70d9)
 
 USBTracer is a lightweight forensic CLI tool designed to trace file activities  
 (**Created / Modified / Deleted**) on removable USB storage devices.
