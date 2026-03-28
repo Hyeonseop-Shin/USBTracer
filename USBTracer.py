@@ -464,6 +464,598 @@ def parse_fat32_deleted_entries_raw(drive_root: str, max_depth: int = 20, max_de
     finally:
         fh.close()
 
+
+# -----------------------------
+# NTFS BPB / MFT parsing
+# -----------------------------
+def parse_ntfs_bpb(fh):
+    """Read NTFS boot sector and return params. Raises ValueError if not NTFS."""
+    bpb = read_at(fh, 0, 512)
+
+    if bpb[3:11] != b"NTFS    ":
+        raise ValueError("Not an NTFS volume (OEM signature mismatch)")
+
+    bytes_per_sec = struct.unpack_from("<H", bpb, 0x0B)[0]
+    sec_per_clus  = bpb[0x0D]
+    total_sectors = struct.unpack_from("<Q", bpb, 0x28)[0]
+    mft_cluster   = struct.unpack_from("<Q", bpb, 0x30)[0]
+    mft_rec_raw   = struct.unpack_from("<b", bpb, 0x40)[0]  # signed int8
+
+    if bytes_per_sec not in (512, 1024, 2048, 4096):
+        raise ValueError("Invalid NTFS bytes/sector")
+    if sec_per_clus == 0:
+        raise ValueError("Invalid NTFS sectors/cluster")
+
+    cluster_size = bytes_per_sec * sec_per_clus
+
+    if mft_rec_raw > 0:
+        mft_record_size_bytes = mft_rec_raw * cluster_size
+    else:
+        mft_record_size_bytes = 1 << (-mft_rec_raw)
+
+    return {
+        "bytes_per_sec": bytes_per_sec,
+        "sec_per_clus": sec_per_clus,
+        "total_sectors": total_sectors,
+        "mft_cluster": mft_cluster,
+        "mft_record_size_bytes": mft_record_size_bytes,
+        "cluster_size": cluster_size,
+    }
+
+
+def apply_fixup(data: bytes, bytes_per_sec: int):
+    """Apply NTFS fixup array. Returns corrected bytearray or None if corrupt."""
+    buf = bytearray(data)
+    fixup_offset = struct.unpack_from("<H", buf, 0x04)[0]
+    fixup_count  = struct.unpack_from("<H", buf, 0x06)[0]
+
+    if fixup_count < 2 or fixup_offset + fixup_count * 2 > len(buf):
+        return None
+
+    signature = struct.unpack_from("<H", buf, fixup_offset)[0]
+
+    for i in range(fixup_count - 1):
+        pos = (i + 1) * bytes_per_sec - 2
+        if pos + 2 > len(buf):
+            break
+        actual = struct.unpack_from("<H", buf, pos)[0]
+        if actual != signature:
+            return None
+        replacement = struct.unpack_from("<H", buf, fixup_offset + 2 + i * 2)[0]
+        struct.pack_into("<H", buf, pos, replacement)
+
+    return buf
+
+
+def parse_mft_record(data: bytes, bytes_per_sec: int):
+    """Parse a single MFT record. Returns dict or None."""
+    if len(data) < 48:
+        return None
+    if data[0:4] != b"FILE":
+        return None
+
+    buf = apply_fixup(data, bytes_per_sec)
+    if buf is None:
+        return None
+
+    flags = struct.unpack_from("<H", buf, 0x16)[0]
+    is_deleted = not (flags & 0x01)
+    is_dir     = bool(flags & 0x02)
+
+    first_attr_offset = struct.unpack_from("<H", buf, 0x14)[0]
+    if first_attr_offset < 0x30 or first_attr_offset >= len(buf):
+        return None
+
+    filename = None
+    parent_ref = None
+    created = None
+    modified = None
+    size = 0
+    start_cluster = 0
+    has_attribute_list = False
+    fn_size = 0
+
+    offset = first_attr_offset
+    while offset + 8 <= len(buf):
+        attr_type = struct.unpack_from("<I", buf, offset)[0]
+        if attr_type == 0xFFFFFFFF or attr_type == 0:
+            break
+
+        attr_len = struct.unpack_from("<I", buf, offset + 4)[0]
+        if attr_len == 0 or offset + attr_len > len(buf):
+            break
+
+        resident_flag = buf[offset + 0x08] if offset + 0x09 <= len(buf) else 1
+
+        # $STANDARD_INFORMATION (0x10) — timestamps
+        if attr_type == 0x10 and resident_flag == 0:
+            if offset + 0x16 <= len(buf):
+                content_offset = struct.unpack_from("<H", buf, offset + 0x14)[0]
+                val = offset + content_offset
+                if val + 0x10 <= len(buf):
+                    created  = filetime_to_dt(struct.unpack_from("<Q", buf, val + 0x00)[0])
+                    modified = filetime_to_dt(struct.unpack_from("<Q", buf, val + 0x08)[0])
+
+        # $ATTRIBUTE_LIST (0x20) — completeness flag
+        elif attr_type == 0x20:
+            has_attribute_list = True
+
+        # $FILE_NAME (0x30) — name and parent
+        elif attr_type == 0x30 and resident_flag == 0:
+            if offset + 0x16 <= len(buf):
+                content_offset = struct.unpack_from("<H", buf, offset + 0x14)[0]
+                val = offset + content_offset
+                if val + 0x42 <= len(buf):
+                    p_ref     = struct.unpack_from("<Q", buf, val + 0x00)[0]
+                    p_ref_num = p_ref & 0x0000FFFFFFFFFFFF
+                    fn_real   = struct.unpack_from("<Q", buf, val + 0x30)[0]
+                    fn_len    = buf[val + 0x40]
+                    ns        = buf[val + 0x41]
+
+                    if ns == 0x02 and filename is not None:
+                        pass  # skip DOS name if we already have a better one
+                    elif val + 0x42 + fn_len * 2 <= len(buf):
+                        fn_bytes = buf[val + 0x42 : val + 0x42 + fn_len * 2]
+                        fn = fn_bytes.decode("utf-16le", errors="replace")
+                        filename   = fn
+                        parent_ref = p_ref_num
+                        fn_size    = fn_real
+
+        # $DATA (0x80) — authoritative file size + start cluster
+        elif attr_type == 0x80:
+            if resident_flag == 0:
+                if offset + 0x14 <= len(buf):
+                    size = struct.unpack_from("<I", buf, offset + 0x10)[0]
+            else:
+                if offset + 0x38 <= len(buf):
+                    size = struct.unpack_from("<Q", buf, offset + 0x30)[0]
+                # Extract start cluster from first data run
+                if offset + 0x22 <= len(buf):
+                    runs_off = struct.unpack_from("<H", buf, offset + 0x20)[0]
+                    rs = offset + runs_off
+                    if rs < offset + attr_len:
+                        hdr = buf[rs]
+                        if hdr != 0:
+                            l_sz = hdr & 0x0F
+                            o_sz = (hdr >> 4) & 0x0F
+                            if rs + 1 + l_sz + o_sz <= len(buf) and o_sz > 0:
+                                start_cluster = int.from_bytes(
+                                    buf[rs + 1 + l_sz : rs + 1 + l_sz + o_sz],
+                                    byteorder="little",
+                                )
+
+        offset += attr_len
+
+    if size == 0 and fn_size > 0:
+        size = fn_size
+
+    if filename is None:
+        return None
+
+    return {
+        "flags": flags,
+        "is_deleted": is_deleted,
+        "is_dir": is_dir,
+        "filename": filename,
+        "parent_ref": parent_ref,
+        "created": created,
+        "modified": modified,
+        "size": size,
+        "start_cluster": start_cluster,
+        "has_attribute_list": has_attribute_list,
+    }
+
+
+def get_mft_total_size(fh, bpb):
+    """Read $MFT record 0. Returns (total_bytes, first_extent_bytes, is_fragmented) or None."""
+    rec_size  = bpb["mft_record_size_bytes"]
+    mft_start = bpb["mft_cluster"] * bpb["cluster_size"]
+    data = read_at(fh, mft_start, rec_size)
+
+    if data[:4] != b"FILE":
+        return None
+
+    buf = apply_fixup(data, bpb["bytes_per_sec"])
+    if buf is None:
+        return None
+
+    first_attr = struct.unpack_from("<H", buf, 0x14)[0]
+    if first_attr < 0x30 or first_attr >= len(buf):
+        return None
+
+    offset = first_attr
+
+    while offset + 8 <= len(buf):
+        attr_type = struct.unpack_from("<I", buf, offset)[0]
+        if attr_type == 0xFFFFFFFF or attr_type == 0:
+            break
+        attr_len = struct.unpack_from("<I", buf, offset + 4)[0]
+        if attr_len == 0 or offset + attr_len > len(buf):
+            break
+
+        if attr_type == 0x80:  # $DATA
+            resident_flag = buf[offset + 0x08]
+            if resident_flag != 0 and offset + 0x38 <= len(buf):
+                total_size = struct.unpack_from("<Q", buf, offset + 0x30)[0]
+
+                # Detect fragmentation via data runs
+                first_extent_bytes = total_size
+                is_fragmented = False
+                if offset + 0x22 <= len(buf):
+                    runs_off = struct.unpack_from("<H", buf, offset + 0x20)[0]
+                    runs_start = offset + runs_off
+                    if runs_start < offset + attr_len:
+                        hdr = buf[runs_start]
+                        if hdr != 0:
+                            len_sz = hdr & 0x0F
+                            off_sz = (hdr >> 4) & 0x0F
+                            if runs_start + 1 + len_sz + off_sz <= len(buf) and len_sz > 0:
+                                run_clusters = int.from_bytes(
+                                    buf[runs_start + 1 : runs_start + 1 + len_sz],
+                                    byteorder="little",
+                                )
+                                first_extent_bytes = run_clusters * bpb["cluster_size"]
+                                next_hdr_pos = runs_start + 1 + len_sz + off_sz
+                                if next_hdr_pos < offset + attr_len and buf[next_hdr_pos] != 0:
+                                    is_fragmented = True
+
+                return (total_size, first_extent_bytes, is_fragmented)
+
+        offset += attr_len
+
+    return None
+
+
+def reconstruct_ntfs_path(parent_map, record_num, rec):
+    """Walk parent chain to build full path."""
+    parts = [rec["filename"]]
+    prefix = ""
+
+    if rec["has_attribute_list"]:
+        prefix = "[partial]"
+
+    current_parent = rec["parent_ref"]
+    depth = 0
+
+    while current_parent is not None and depth < 20:
+        if current_parent == 5:  # MFT record 5 = root directory
+            break
+        if current_parent not in parent_map:
+            prefix = prefix or "[orphan]"
+            break
+
+        parent_name, grandparent = parent_map[current_parent]
+        parts.append(parent_name)
+        current_parent = grandparent
+        depth += 1
+
+    parts.reverse()
+    path = os.path.join(*parts) if parts else rec["filename"]
+    if prefix:
+        path = f"{prefix}/{path}"
+    return path
+
+
+def parse_ntfs_deleted_entries_raw(drive_root: str, max_deleted: int = 50000):
+    """Open NTFS volume, parse MFT, collect deleted entries."""
+    fh = open_volume_raw(drive_root)
+    try:
+        bpb = parse_ntfs_bpb(fh)
+        rec_size  = bpb["mft_record_size_bytes"]
+        mft_start = bpb["mft_cluster"] * bpb["cluster_size"]
+
+        mft_info = get_mft_total_size(fh, bpb)
+        if mft_info is not None:
+            total_size, first_extent_bytes, is_fragmented = mft_info
+            if is_fragmented:
+                print("[!] Fragmented MFT detected -- only the first extent will be parsed.")
+                scannable_bytes = min(total_size, first_extent_bytes)
+            else:
+                scannable_bytes = total_size
+            total_records = scannable_bytes // rec_size
+        else:
+            total_records = 100000  # fallback
+
+        parent_map = {}   # record_num -> (filename, parent_ref)
+        deleted = []
+        corrupt_count = 0
+
+        for i in range(total_records):
+            if i > 0 and i % 10000 == 0:
+                print(f"\r[*] MFT progress: {i} / {total_records} records...", end="", flush=True)
+
+            file_offset = mft_start + i * rec_size
+            try:
+                data = read_at(fh, file_offset, rec_size)
+            except Exception:
+                corrupt_count += 1
+                continue
+
+            if len(data) < rec_size:
+                break
+
+            if data[:4] == b"\x00\x00\x00\x00":
+                continue
+
+            rec = parse_mft_record(data, bpb["bytes_per_sec"])
+            if rec is None:
+                corrupt_count += 1
+                continue
+
+            if len(parent_map) < 2_000_000:
+                parent_map[i] = (rec["filename"], rec["parent_ref"])
+
+            if rec["is_deleted"]:
+                deleted.append({"record_num": i, "rec": rec})
+                if len(deleted) >= max_deleted:
+                    break
+
+        print()  # newline after progress
+
+        if corrupt_count > 0:
+            print(f"[*] Skipped {corrupt_count} corrupt MFT records")
+        if len(parent_map) >= 2_000_000:
+            print("[!] MFT parent map capped at 2M entries -- some paths may show as [orphan]")
+
+        results = []
+        for entry in deleted:
+            rec = entry["rec"]
+            path = reconstruct_ntfs_path(parent_map, entry["record_num"], rec)
+            results.append({
+                "time": rec["modified"] or rec["created"],
+                "original_path": path,
+                "size": rec["size"],
+                "start_cluster": rec["start_cluster"],
+                "is_dir": rec["is_dir"],
+            })
+
+        results.sort(key=lambda x: x["time"] or datetime.min)
+        return results
+
+    finally:
+        fh.close()
+
+
+# -----------------------------
+# exFAT VBR / directory parsing
+# -----------------------------
+def parse_exfat_vbr(fh):
+    """Read exFAT Volume Boot Record. Raises ValueError if not exFAT."""
+    vbr = read_at(fh, 0, 512)
+
+    if vbr[3:11] != b"EXFAT   ":
+        raise ValueError("Not an exFAT volume (signature mismatch)")
+
+    fat_offset          = struct.unpack_from("<I", vbr, 0x50)[0]
+    cluster_heap_offset = struct.unpack_from("<I", vbr, 0x58)[0]
+    cluster_count       = struct.unpack_from("<I", vbr, 0x5C)[0]
+    root_dir_cluster    = struct.unpack_from("<I", vbr, 0x60)[0]
+
+    bps_shift = vbr[0x6C]
+    spc_shift = vbr[0x6D]
+    bytes_per_sec = 1 << bps_shift
+    sec_per_clus  = 1 << spc_shift
+    cluster_size  = bytes_per_sec * sec_per_clus
+
+    if bytes_per_sec not in (512, 1024, 2048, 4096):
+        raise ValueError("Invalid exFAT bytes/sector")
+
+    return {
+        "bytes_per_sec": bytes_per_sec,
+        "sec_per_clus": sec_per_clus,
+        "cluster_heap_offset": cluster_heap_offset,
+        "cluster_count": cluster_count,
+        "root_dir_cluster": root_dir_cluster,
+        "fat_offset": fat_offset,
+        "cluster_size": cluster_size,
+    }
+
+
+def exfat_cluster_to_offset(vbr, cluster_num: int) -> int:
+    return (vbr["cluster_heap_offset"] * vbr["bytes_per_sec"]) + (
+        (cluster_num - 2) * vbr["cluster_size"]
+    )
+
+
+def read_exfat_fat_entry(fh, vbr, cluster_num: int) -> int:
+    fat_start = vbr["fat_offset"] * vbr["bytes_per_sec"]
+    off = fat_start + cluster_num * 4
+    return struct.unpack_from("<I", read_at(fh, off, 4), 0)[0]
+
+
+def iter_exfat_cluster_chain(fh, vbr, start_cluster: int,
+                             no_fat_chain: bool = False,
+                             data_length: int = 0,
+                             max_steps: int = 200000):
+    """Follow exFAT cluster chain. If NoFatChain, yield contiguous clusters."""
+    if no_fat_chain and data_length > 0:
+        num_clusters = (data_length + vbr["cluster_size"] - 1) // vbr["cluster_size"]
+        for i in range(num_clusters):
+            yield start_cluster + i
+        return
+
+    cur = start_cluster
+    steps = 0
+    while cur >= 2 and cur != 0xFFFFFFFF:
+        yield cur
+        cur = read_exfat_fat_entry(fh, vbr, cur)
+        steps += 1
+        if steps > max_steps:
+            break
+
+
+def exfat_timestamp_to_dt(ts_uint32: int, utc_offset_byte: int = 0x00):
+    """Convert exFAT timestamp uint32 + UTC offset byte to datetime."""
+    if ts_uint32 == 0:
+        return None
+
+    date_val = (ts_uint32 >> 16) & 0xFFFF
+    time_val = ts_uint32 & 0xFFFF
+
+    dt = fat_date_time_to_dt(date_val, time_val)
+    if dt is None:
+        return None
+
+    if utc_offset_byte & 0x80:
+        raw = utc_offset_byte & 0x7F
+        offset_val = raw - 128 if raw >= 64 else raw
+        from datetime import timedelta, timezone
+        utc_dt = dt - timedelta(minutes=offset_val * 15)
+        utc_dt = utc_dt.replace(tzinfo=timezone.utc)
+        return utc_dt.astimezone().replace(tzinfo=None)
+
+    return dt
+
+
+def parse_exfat_dir_entries(fh, vbr, dir_start_cluster: int,
+                            parent_path: str = "", max_deleted: int = 50000):
+    """Parse exFAT directory. Return (deleted_entries, subdirs_to_visit)."""
+    deleted = []
+    subdirs = []
+    cluster_size = vbr["cluster_size"]
+
+    dir_data = bytearray()
+    max_dir_bytes = 100 * 1024 * 1024  # 100 MB safety cap
+    for clus in iter_exfat_cluster_chain(fh, vbr, dir_start_cluster):
+        chunk = read_at(fh, exfat_cluster_to_offset(vbr, clus), cluster_size)
+        dir_data.extend(chunk)
+        if len(dir_data) > max_dir_bytes:
+            break
+
+    i = 0
+    while i + 32 <= len(dir_data):
+        ent = dir_data[i:i + 32]
+        entry_type = ent[0]
+
+        if entry_type == 0x00:
+            break
+
+        # System metadata (Bitmap 0x81/0x01, Upcase 0x82/0x02, Label 0x83/0x03)
+        type_code = entry_type & 0x7F
+        if type_code in (0x01, 0x02, 0x03, 0x04):
+            i += 32
+            continue
+
+        # Orphaned secondary entries without preceding primary
+        if type_code in (0x40, 0x41):
+            i += 32
+            continue
+
+        # File Directory Entry (active 0x85 / deleted 0x05)
+        if type_code == 0x05:
+            is_deleted_entry = not (entry_type & 0x80)
+            secondary_count = ent[0x01]
+
+            if secondary_count == 0:
+                i += 32
+                continue
+
+            if i + (1 + secondary_count) * 32 > len(dir_data):
+                break
+
+            attr_flags = struct.unpack_from("<H", ent, 0x04)[0]
+            is_dir_ent = bool(attr_flags & 0x10)
+            create_ts  = struct.unpack_from("<I", ent, 0x08)[0]
+            modify_ts  = struct.unpack_from("<I", ent, 0x0C)[0]
+            create_utc = ent[0x16]
+            modify_utc = ent[0x17]
+
+            stream_ext = None
+            name_parts = []
+            valid_set  = True
+
+            for j in range(secondary_count):
+                sec_ent  = dir_data[i + (1 + j) * 32 : i + (2 + j) * 32]
+                sec_type = sec_ent[0] & 0x7F
+
+                if j == 0:
+                    if sec_type != 0x40:
+                        valid_set = False
+                        break
+                    stream_ext = sec_ent
+                else:
+                    if sec_type != 0x41:
+                        valid_set = False
+                        break
+                    name_parts.append(sec_ent)
+
+            if not valid_set or stream_ext is None:
+                i += (1 + secondary_count) * 32
+                continue
+
+            sec_flags    = stream_ext[0x01]
+            no_fat_chain = bool(sec_flags & 0x01)
+            name_length  = stream_ext[0x03]
+            first_clus   = struct.unpack_from("<I", stream_ext, 0x14)[0]
+            data_length  = struct.unpack_from("<Q", stream_ext, 0x18)[0]
+
+            name_chars = b""
+            for np in name_parts:
+                name_chars += np[0x02:0x02 + 30]
+            name_bytes = name_chars[: name_length * 2]
+            filename = name_bytes.decode("utf-16le", errors="replace")
+
+            full_path  = os.path.join(parent_path, filename) if parent_path else filename
+            created_dt  = exfat_timestamp_to_dt(create_ts, create_utc)
+            modified_dt = exfat_timestamp_to_dt(modify_ts, modify_utc)
+
+            if is_deleted_entry:
+                deleted.append({
+                    "time": modified_dt or created_dt,
+                    "original_path": full_path,
+                    "size": data_length,
+                    "start_cluster": first_clus,
+                    "is_dir": is_dir_ent,
+                })
+                if len(deleted) >= max_deleted:
+                    break
+
+            if not is_deleted_entry and is_dir_ent and first_clus >= 2:
+                subdirs.append((first_clus, full_path))
+
+            i += (1 + secondary_count) * 32
+            continue
+
+        i += 32
+
+    return deleted, subdirs
+
+
+def parse_exfat_deleted_entries_raw(drive_root: str, max_depth: int = 20,
+                                    max_deleted: int = 50000):
+    """Recursively scan exFAT directories for deleted entries."""
+    fh = open_volume_raw(drive_root)
+    try:
+        vbr = parse_exfat_vbr(fh)
+        root_cluster = vbr["root_dir_cluster"]
+
+        deleted_all = []
+        stack = [(root_cluster, "")]
+        depth = 0
+
+        while stack and depth < max_depth:
+            next_stack = []
+            for clus, path in stack:
+                d, subs = parse_exfat_dir_entries(
+                    fh, vbr, clus, parent_path=path,
+                    max_deleted=max_deleted - len(deleted_all),
+                )
+                deleted_all.extend(d)
+                next_stack.extend(subs)
+                if len(deleted_all) >= max_deleted:
+                    break
+            stack = next_stack
+            depth += 1
+            if len(deleted_all) >= max_deleted:
+                break
+
+        deleted_all.sort(key=lambda x: x["time"] or datetime.min)
+        return deleted_all
+
+    finally:
+        fh.close()
+
+
 # -----------------------------
 # Utilities
 # -----------------------------
@@ -640,6 +1232,7 @@ def show_loading():
     steps = [
         "Scanning file system",
         "Collecting file metadata",
+        "Parsing raw filesystem structures (MFT / directory entries)",
         "Parsing deletion artifacts ($RECYCLE.BIN)",
         "Building activity timeline"
     ]
@@ -700,14 +1293,44 @@ def main():
         except Exception as e:
             print(f"[!] FAT32 RAW parsing failed: {e}")
 
-        # FAT32에서 휴지통은 의미 없지만, 보조로 병합 가능
+        rb = parse_recycle_bin(selected)
+        if rb:
+            print(f"[*] Recycle Bin entries merged: {len(rb)}")
+            deleted.extend(rb)
+
+    elif fs == "NTFS":
+        print("[*] NTFS detected → scanning MFT for deleted records")
+        print("[*] Note: NTFS parser handles single-record entries. Files with attribute lists may not be fully detected.")
+        try:
+            deleted = parse_ntfs_deleted_entries_raw(selected)
+            print(f"[*] NTFS deleted entries found: {len(deleted)}")
+        except PermissionError:
+            print("[!] RAW volume access denied (run as Administrator)")
+        except Exception as e:
+            print(f"[!] NTFS MFT parsing failed: {e}")
+
+        rb = parse_recycle_bin(selected)
+        if rb:
+            print(f"[*] Recycle Bin entries merged: {len(rb)}")
+            deleted.extend(rb)
+
+    elif fs == "EXFAT":
+        print("[*] exFAT detected → scanning directory entries for deleted files")
+        try:
+            deleted = parse_exfat_deleted_entries_raw(selected)
+            print(f"[*] exFAT deleted entries found: {len(deleted)}")
+        except PermissionError:
+            print("[!] RAW volume access denied (run as Administrator)")
+        except Exception as e:
+            print(f"[!] exFAT directory parsing failed: {e}")
+
         rb = parse_recycle_bin(selected)
         if rb:
             print(f"[*] Recycle Bin entries merged: {len(rb)}")
             deleted.extend(rb)
 
     else:
-        print(f"[*] {fs} detected → Recycle Bin only (RAW parser not implemented)")
+        print(f"[*] {fs} detected → Recycle Bin only")
         deleted = parse_recycle_bin(selected)
 
     # 3) Timeline

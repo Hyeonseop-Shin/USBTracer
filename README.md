@@ -28,8 +28,8 @@ to the operating system.
 | File System | Status |
 |------------|--------|
 | FAT32      | ✅ Supported (raw directory entry parsing) |
-| NTFS       | ❌ Not supported (planned) |
-| exFAT      | ❌ Not supported (planned) |
+| NTFS       | ✅ Supported (MFT record parsing, single-record entries) |
+| exFAT      | ✅ Supported (directory entry set parsing) |
 
 > ⚠️ Deleted file detection on FAT32 is performed at the **filesystem level**,  
 > not through OS-level APIs.
